@@ -43,9 +43,16 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_DELAY_HANDLED: "1"
           PYTHONUNBUFFERED: "1"
           PYTHONUTF8: "1"
         run: |
+          if ($env:GITHUB_EVENT_NAME -eq "schedule") {
+            $delay = Get-Random -Minimum 0 -Maximum 600
+            echo "[Anti-Detection] Scheduled run: sleeping $delay seconds before starting..."
+            Start-Sleep -Seconds $delay
+          }
+
           if ($env:PROXY_URL) {
             $SINGBOX_VER="1.11.0"
             $ARCHIVE="sing-box-${SINGBOX_VER}-windows-amd64.zip"

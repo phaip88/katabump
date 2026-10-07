@@ -419,6 +419,10 @@ def create_browser():
     co.set_argument('--disable-infobars')
     co.set_argument('--lang=en-US')
     co.set_argument('--disable-popup-blocking')
+    co.set_argument('--disable-background-networking')
+    co.set_argument('--disable-sync')
+    co.set_argument('--disable-default-apps')
+    co.set_argument('--disable-component-update')
     return Chromium(co)
 
 def process_user(user):
@@ -439,7 +443,37 @@ def process_user(user):
             print("[stealth] 已注入反自动化检测脚本")
         except Exception as e:
             print(f"[stealth] 注入失败(可忽略): {sanitize_log(e)}")
-        page.get("https://dashboard.katabump.com/auth/login", timeout=60)
+        login_url = "https://dashboard.katabump.com/auth/login"
+        nav_success = False
+        for attempt in range(1, 4):
+            try:
+                page.get(login_url, timeout=45)
+                time.sleep(2)
+                curr_url = page.url or ""
+                curr_title = page.title or ""
+                if curr_url.startswith("chrome-error://"):
+                    print(f"[login] 尝试 {attempt}: 检测到内部网络错误页 ({curr_url})，5秒后重试...")
+                    time.sleep(5)
+                    continue
+                if page.ele('css:input[type="email"]', timeout=3) or \
+                   "Just a moment" in curr_title or \
+                   page.ele('#challenge-running', timeout=2):
+                    nav_success = True
+                    break
+                print(f"[login] 尝试 {attempt}: 页面未渲染关键元素 (title={curr_title!r})，5秒后重试...")
+            except Exception as e:
+                print(f"[login] 尝试 {attempt} 加载异常: {sanitize_log(e)}")
+            time.sleep(5)
+
+        if not nav_success:
+            print("❌ 登录页面连续加载失败（可能代理或网络中断）")
+            screenshot_path = f"screenshots/{safe_user}_nav_failed.png"
+            try:
+                page.get_screenshot(path=screenshot_path)
+            except Exception:
+                pass
+            send_tg_message(f"⚠️ 处理未完成\n用户: {masked_u}\n原因: 登录页无法打开或网络中断", screenshot_path)
+            return False
         
         # 5秒盾前置检测
         print(f"[login] 进入登录页: title={page.title!r} url={page.url}")
@@ -709,7 +743,7 @@ def main():
         print("\n✅ 所有账号续期成功！")
 
 if __name__ == "__main__":
-    if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and os.environ.get("SCHEDULE_DELAY_HANDLED") != "1":
         delay = random.randint(0, 10 * 60)
         print(f"[Anti-Detection] Scheduled run: 延迟 {delay} 秒...")
         time.sleep(delay)
