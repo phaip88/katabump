@@ -8,6 +8,7 @@ import base64
 import sys
 import random
 import subprocess
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 from DrissionPage import Chromium, ChromiumOptions
 
@@ -41,6 +42,39 @@ def mask_username(username):
     if len(username) <= 2:
         return username[0] + "*"
     return username[0] + "*" * (len(username) - 2) + username[-1]
+
+RUN_RESULTS = []
+
+def record_result(username, status, detail=''):
+    """记录单账号处理结果，供末尾汇总与通知解析使用。
+    status: renewed（已续期）/ not_due（未到续期时间）/ failed（失败）"""
+    RUN_RESULTS.append({
+        'user': mask_username(username),
+        'status': status,
+        'detail': detail or ''
+    })
+
+def normalize_renewal_date(date_str):
+    """把 '17 December' / 'August 24, 2026' 等日期统一成 YYYY-MM-DD。"""
+    if not date_str:
+        return ''
+    raw = str(date_str).strip().replace('.', '')
+    if re.search(r'\b(19|20)\d{2}\b', raw):
+        for fmt in ('%d %B %Y', '%B %d, %Y', '%d %b %Y', '%b %d, %Y'):
+            try:
+                return datetime.strptime(raw, fmt).strftime('%Y-%m-%d')
+            except Exception:
+                pass
+        return raw
+    for fmt in ('%d %B', '%B %d', '%d %b', '%b %d'):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(year=datetime.now().year)
+            if dt.date() < (datetime.now().date() - timedelta(days=1)):
+                dt = dt.replace(year=dt.year + 1)
+            return dt.strftime('%Y-%m-%d')
+        except Exception:
+            pass
+    return raw
 
 def page_text(page) -> str:
     """安全提取整页可见文本（用于子串匹配，避免精确 text: 漏匹配）。"""
@@ -589,6 +623,7 @@ def process_user(user):
             except Exception:
                 pass
             send_tg_message(f"⚠️ 处理未完成\n用户: {masked_u}\n原因: 登录页无法打开或网络中断", screenshot_path)
+            record_result(username, 'failed', '登录页无法打开或网络中断')
             return False
         
         # 5秒盾前置检测
@@ -615,6 +650,7 @@ def process_user(user):
             screenshot_path = f"screenshots/{safe_user}_troubleshoot.png"
             page.get_screenshot(path=screenshot_path, full_page=True)
             send_tg_message(f"⚠️ 登录失败 (被CF彻底拦截)\n用户: {masked_u}", screenshot_path)
+            record_result(username, 'failed', '登录被 Cloudflare 拦截')
             return False
 
         ts_passed = solve_turnstile(page, timeout_sec=25)
@@ -644,11 +680,13 @@ def process_user(user):
             screenshot_path = f"screenshots/{safe_user}_captcha_fail.png"
             page.get_screenshot(path=screenshot_path)
             send_tg_message(f"⚠️ 登录失败 (需过盾)\n用户: {masked_u}", screenshot_path)
+            record_result(username, 'failed', '登录要求人机验证')
             return False
 
         if page.ele("text:These credentials do not match", timeout=2):
             print("登录失败: 密码或账号错误")
             send_tg_message(f"⚠️ 登录失败 (账号密码错误)\n用户: {masked_u}")
+            record_result(username, 'failed', '账号或密码错误')
             return False
             
         print("成功发起登录，等待 'See' 按钮...")
@@ -660,6 +698,7 @@ def process_user(user):
             screenshot_path = f"screenshots/{safe_user}_see_not_found.png"
             page.get_screenshot(path=screenshot_path)
             send_tg_message(f"⚠️ 处理未完成\n用户: {masked_u}\n原因: 未找到 See 链接", screenshot_path)
+            record_result(username, 'failed', '登录未成功（未找到 See 按钮）')
             return False
 
         print("进入控制面板，寻找 Renew 按钮...")
@@ -670,6 +709,7 @@ def process_user(user):
         else:
             print("未找到 Renew 按钮，可能已无服务器。")
             send_tg_message(f"⚠️ 续期失败\n用户: {masked_u}\n原因: 未找到 Renew 按钮")
+            record_result(username, 'failed', '未找到 Renew 按钮')
             return False
 
         # 未到续期时间检测（模态框内直接出现提示）
@@ -680,11 +720,14 @@ def process_user(user):
             screenshot_path = f"screenshots/{safe_user}_skip.png"
             page.get_screenshot(path=screenshot_path)
             if date_str:
+                date_str = normalize_renewal_date(date_str)
                 print(f"执行查询成功 续期时间未到 具体续期执行时间为：{date_str}")
                 send_tg_message(f"ℹ️ 续期时间未到\n用户: {masked_u}\n具体续期执行时间为：{date_str}", screenshot_path)
+                record_result(username, 'not_due', date_str)
                 return True
             print("❌ 检测到未到续期时间，但未能解析出具体执行时间")
             send_tg_message(f"❌ 续期状态异常\n用户: {masked_u}\n官方提示: {raw}\n（未解析到具体续期时间）", screenshot_path)
+            record_result(username, 'failed', '未到续期时间但无法解析具体日期')
             return False
 
         # 处理弹窗内的 Altcha 验证
@@ -760,27 +803,33 @@ def process_user(user):
         if captcha_err:
             print("⚠️ 确认时遭遇 Captcha 错误。")
             send_tg_message(f"⚠️ 续期失败\n用户: {masked_u}\n原因: 确认阶段提示 Captcha 错误", final_path)
+            record_result(username, 'failed', '确认阶段提示 Captcha 错误')
             return False
 
         if not_time:
             # 点击确认后仍提示未到续期时间：按"未到续期时间"分支处理
             date_str = extract_renewal_date(not_time_text)
             if date_str:
+                date_str = normalize_renewal_date(date_str)
                 print(f"执行查询成功 续期时间未到 具体续期执行时间为：{date_str}")
                 send_tg_message(f"ℹ️ 续期时间未到\n用户: {masked_u}\n具体续期执行时间为：{date_str}", final_path)
+                record_result(username, 'not_due', date_str)
                 return True
             print("❌ 检测到未到续期时间，但未能解析出具体执行时间")
             send_tg_message(f"❌ 续期状态异常\n用户: {masked_u}\n官方提示: {not_time_text}\n（未解析到具体续期时间）", final_path)
+            record_result(username, 'failed', '未到续期时间但无法解析具体日期')
             return False
 
         # 续期成功：提取下次续期时间并截图
         next_date = extract_renewal_date(page_text(page))
         if next_date:
+            next_date = normalize_renewal_date(next_date)
             print(f"✅ 续期成功，下次续期的时间为：{next_date}")
             send_tg_message(f"✅ 续期成功\n用户: {masked_u}\n下次续期的时间为：{next_date}", final_path)
         else:
             print("✅ 续期成功（未查询到具体下次续期时间）")
             send_tg_message(f"✅ 续期成功\n用户: {masked_u}\n（未查询到具体下次续期时间）", final_path)
+        record_result(username, 'renewed', next_date or '')
         return True
             
     except Exception as e:
@@ -793,6 +842,7 @@ def process_user(user):
         except:
             pass
         send_tg_message(f"❌ 运行异常\n用户: {masked_u}\n原因: {safe_e}", screenshot_path)
+        record_result(username, 'failed', safe_e)
         return False
     finally:
         if browser:
@@ -807,10 +857,27 @@ def main():
         users = json.loads(users_json)
     except:
         users = []
-        
+
+    def emit_summary(status, skipped=0, note=''):
+        renewed = [r for r in RUN_RESULTS if r['status'] == 'renewed']
+        not_due = [r for r in RUN_RESULTS if r['status'] == 'not_due']
+        failed = [r for r in RUN_RESULTS if r['status'] == 'failed']
+        summary = {
+            'status': status,
+            'total': len(RUN_RESULTS),
+            'renewed': len(renewed),
+            'not_due': len(not_due),
+            'failed': len(failed),
+            'skipped': skipped,
+            'note': note,
+            'accounts': RUN_RESULTS
+        }
+        print("\nRENEW_RESULT_JSON=" + json.dumps(summary, ensure_ascii=False))
+
     if not users:
         print("⚠️ USERS_JSON 未提供或解析失败！")
-        return
+        emit_summary('failed', note='USERS_JSON 未提供或解析失败')
+        sys.exit(1)
 
     # 条目校验：缺 username/password 的记录会导致后续崩溃，直接跳过
     valid_users = []
@@ -824,7 +891,8 @@ def main():
         print(f"共跳过 {skipped}/{len(users)} 条无效条目")
     if not valid_users:
         print("⚠️ USERS_JSON 中没有有效条目！")
-        return
+        emit_summary('failed', skipped=skipped, note='USERS_JSON 中没有有效条目')
+        sys.exit(1)
     users = valid_users
 
     # 去重：同一邮箱只处理一次（忽略大小写与首尾空白）
@@ -842,26 +910,46 @@ def main():
         print(f"共跳过 {dup} 个重复账号")
     users = unique_users
 
-    failed_users = []
     for user in users:
         try:
-            success = process_user(user)
+            process_user(user)
         except Exception as e:
             safe_e = sanitize_log(e)
             print(f"单账号处理崩溃（已隔离，不影响后续账号）: {safe_e}")
-            success = False
-        if not success:
-            failed_users.append(mask_username(user.get('username')))
+            record_result(user.get('username'), 'failed', safe_e)
         time.sleep(0.5)
-    
-    if len(failed_users) == len(users) and len(users) > 0:
+
+    renewed = [r for r in RUN_RESULTS if r['status'] == 'renewed']
+    not_due = [r for r in RUN_RESULTS if r['status'] == 'not_due']
+    failed = [r for r in RUN_RESULTS if r['status'] == 'failed']
+
+    if failed and len(failed) == len(RUN_RESULTS):
+        status = 'failed'
+    elif failed:
+        status = 'partial'
+    elif renewed:
+        status = 'renewed'
+    elif not_due:
+        status = 'not_due'
+    else:
+        status = 'failed'
+    emit_summary(status, skipped=skipped)
+
+    if status == 'failed':
         print("\n❌ 所有账号续期均失败，退出代码 1")
         sys.exit(1)
-    elif failed_users:
-        print(f"\n⚠️ 部分账号续期失败: {', '.join(failed_users)}")
+    elif status == 'partial':
+        print(f"\n⚠️ 部分账号续期失败: {', '.join(r['user'] for r in failed)}")
         sys.exit(1)
+    elif status == 'not_due':
+        for r in not_due:
+            print(f"ℹ️ {r['user']} 未到续期时间，下次续期时间：{r['detail']}")
+        print("\nℹ️ 所有账号均未到续期时间，本次无需续期")
     else:
-        print("\n✅ 所有账号续期成功！")
+        for r in renewed:
+            extra = f"，下次续期时间：{r['detail']}" if r['detail'] else ""
+            print(f"✅ {r['user']} 续期成功{extra}")
+        print("\n✅ 续期完成")
 
 if __name__ == "__main__":
     if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and os.environ.get("SCHEDULE_DELAY_HANDLED") != "1":
