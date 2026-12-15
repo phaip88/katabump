@@ -7,6 +7,7 @@ import hashlib
 import base64
 import sys
 import random
+import subprocess
 from urllib.parse import urlparse
 from DrissionPage import Chromium, ChromiumOptions
 
@@ -222,6 +223,33 @@ def click_turnstile_shadow_input(page):
     return False
 
 
+def click_turnstile_widget(page):
+    """用真实鼠标事件点击 flexible/visible 型 Turnstile 组件左侧复选框。
+    Cyqle 中的 Turnstile 组件渲染在 closed shadow DOM 内，元素定位难以命中，
+    直接按组件外框坐标点击更可靠。"""
+    try:
+        rect = page.run_js("""
+            var w = document.querySelector('.cf-turnstile');
+            if (!w) return null;
+            var r = w.getBoundingClientRect();
+            if (!r || r.width < 50 || r.height < 20) return null;
+            return [r.x, r.y, r.width, r.height];
+        """)
+    except Exception:
+        return False
+    if not rect or len(rect) != 4:
+        return False
+    try:
+        x, y, w, h = [float(v) for v in rect]
+        # 复选框中心约位于组件左侧 12.5% 宽度、垂直居中位置
+        page.actions.move_to((x + w * 0.5, y + h * 0.5)) \
+                    .move_to((x + w * 0.125, y + h * 0.5), duration=0.4) \
+                    .click()
+        return True
+    except Exception:
+        return False
+
+
 def solve_turnstile(page, timeout_sec=30):
     print("开始检测 Turnstile...")
     turnstile_diag(page, "init")
@@ -256,8 +284,11 @@ def solve_turnstile(page, timeout_sec=30):
             # invisible/flexible 变体无复选框时返回 False，此时只能等
             # Cloudflare 后台把 token 写进隐藏 input；节流为每 5 秒尝试一次。
             if time.time() >= next_click_at:
-                if click_turnstile_shadow_input(page):
-                    print(f"[TS] iter {i}: 已执行 Turnstile 点击")
+                if click_turnstile_widget(page):
+                    print(f"[TS] iter {i}: 已执行 Turnstile 复选框点击")
+                    clicked = True
+                elif click_turnstile_shadow_input(page):
+                    print(f"[TS] iter {i}: 已执行 Turnstile shadow-input 点击")
                     clicked = True
                 elif i % 5 == 0:
                     print(f"[TS] iter {i}: 暂无可点击目标（invisible/flexible 变体），等待后台下发 token")
@@ -331,16 +362,39 @@ def handle_altcha(page):
         challenge_url = page.run_js("""
             (() => {
                 const widget = document.querySelector('#renew-modal altcha-widget') || document.querySelector('altcha-widget');
-                return widget ? (widget.getAttribute('challengeurl') || widget.challengeurl) : null;
+                const url = widget ? (widget.getAttribute('challengeurl') || widget.challengeurl) : '';
+                return typeof url === 'string' && url ? url : '';
             })();
-        """) or "https://altcha.katabump.fr/challenge"
-        
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        }
-        resp = requests.get(challenge_url, headers=headers, timeout=10)
-        if resp.status_code == 200:
-            challenge_data = resp.json()
+        """) or "https://dashboard.katabump.com/api-client/altcha-challenge"
+
+        # 该 challenge 接口需要登录态，必须通过浏览器上下文（携带 Cookie）获取
+        challenge_data = None
+        try:
+            js_fetch = (
+                "fetch(%s, {headers: {'Accept': 'application/json'}, credentials: 'include'})"
+                ".then(r => r.text())" % json.dumps(challenge_url)
+            )
+            cdp_res = page.run_cdp(
+                "Runtime.evaluate",
+                expression=js_fetch,
+                awaitPromise=True,
+                returnByValue=True,
+            )
+            raw_text = ((cdp_res or {}).get("result") or {}).get("value") or ""
+            if raw_text:
+                challenge_data = json.loads(raw_text)
+        except Exception as e:
+            print(f"浏览器上下文获取 ALTCHA challenge 失败: {sanitize_log(e)}")
+
+        if not challenge_data:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            }
+            resp = requests.get(challenge_url, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                challenge_data = resp.json()
+
+        if challenge_data:
             payload_b64 = solve_altcha_pow(challenge_data)
             if payload_b64:
                 print("PoW 求解成功，注入 Payload 到组件...")
@@ -399,19 +453,36 @@ STEALTH_INIT_JS = """
 })();
 """
 
-def create_browser():
-    """创建并配置独立的 Chromium 实例，确保账号间 Session 完全隔离"""
-    co = ChromiumOptions()
-    co.auto_port()
-    EXTENSION_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "CDP_patcher", "turnstilePatch"))
-    if os.path.exists(EXTENSION_PATH):
-        co.add_extension(EXTENSION_PATH)
-        print(f"Loaded Turnstile CDP extension from {EXTENSION_PATH}")
+def _cdp_ready(port):
+    """检查指定 CDP 端口是否已就绪"""
+    try:
+        return requests.get(f'http://127.0.0.1:{port}/json/version', timeout=1).status_code == 200
+    except Exception:
+        return False
 
-    if PROXY_SERVER:
-        co.set_proxy(PROXY_SERVER)
-        print(f"Using proxy: {PROXY_SERVER}")
+def _resolve_browser_path():
+    """按环境变量与常见路径查找可用的 Chrome/Chromium 可执行文件"""
+    for candidate in (
+        os.environ.get('CYQLE_BROWSER_BIN'),
+        '/opt/brave.com/brave/brave',
+        os.environ.get('CHROME_PATH'),
+        '/usr/bin/google-chrome',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/usr/local/bin/google-chrome',
+    ):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
 
+def _is_wrapper_binary(path):
+    """判断是否为 Cyqle 等环境中固定端口的浏览器包装器"""
+    try:
+        return os.path.basename(os.path.realpath(path)) == 'browser'
+    except Exception:
+        return False
+
+def _configure_common_args(co):
     co.set_argument('--disable-blink-features=AutomationControlled')
     co.set_argument('--start-maximized')
     co.set_argument('--no-first-run')
@@ -423,6 +494,51 @@ def create_browser():
     co.set_argument('--disable-sync')
     co.set_argument('--disable-default-apps')
     co.set_argument('--disable-component-update')
+
+def create_browser():
+    """创建并配置独立的 Chromium 实例，确保账号间 Session 完全隔离"""
+    co = ChromiumOptions()
+    browser_path = _resolve_browser_path()
+
+    # Cyqle 包装器回退：google-chrome 包装器固定以 CDP 9222 启动浏览器，不支持 auto_port()
+    if browser_path and _is_wrapper_binary(browser_path):
+        cdp_port = int(os.environ.get('CYQLE_CDP_PORT', '9222'))
+        if not _cdp_ready(cdp_port):
+            subprocess.Popen(
+                [browser_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(60):
+                if _cdp_ready(cdp_port):
+                    break
+                time.sleep(0.5)
+        if not _cdp_ready(cdp_port):
+            raise RuntimeError(f'浏览器 CDP 端口 {cdp_port} 在 30 秒内未就绪')
+        co.set_local_port(cdp_port)
+        if PROXY_SERVER:
+            co.set_proxy(PROXY_SERVER)
+            print(f"Using proxy: {PROXY_SERVER}")
+        return Chromium(co)
+
+    # Cyqle 等环境：优先直接启动真实 Brave 二进制，保留正常 UA 与可控参数，
+    # 避免包装器加载的 privacy-guard 扩展改写 UA 导致 Turnstile 无法签发 token。
+    if browser_path:
+        co.set_browser_path(browser_path)
+        if os.path.realpath(browser_path) == '/opt/brave.com/brave/brave':
+            co.set_argument('--no-sandbox')
+            co.set_argument('--window-size=1365,912')
+            co.set_argument('--lang=en-US')
+    co.auto_port()
+    EXTENSION_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "CDP_patcher", "turnstilePatch"))
+    if os.path.exists(EXTENSION_PATH):
+        co.add_extension(EXTENSION_PATH)
+        print(f"Loaded Turnstile CDP extension from {EXTENSION_PATH}")
+    if PROXY_SERVER:
+        co.set_proxy(PROXY_SERVER)
+        print(f"Using proxy: {PROXY_SERVER}")
+    _configure_common_args(co)
     return Chromium(co)
 
 def process_user(user):
@@ -507,14 +623,19 @@ def process_user(user):
 
         login_btn = page.ele('css:button[id="submit"]')
         if login_btn:
-            user_input = page.ele('css:input[name="email"]')
-            if user_input:
-                user_input.input(username, clear=True)
-            
-            pwd_input = page.ele('css:input[name="password"]')
-            if pwd_input:
-                pwd_input.input(password, clear=True)
-            
+            # 仅在字段为空时补填：该登录页对 clear=True 处理异常，重复填充会导致账号/密码翻倍
+            cur_user = page.run_js("var e=document.querySelector('input[name=email]');return e?e.value:''") or ''
+            if not cur_user.strip():
+                user_input = page.ele('css:input[name="email"]')
+                if user_input:
+                    user_input.input(username, clear=True)
+
+            cur_pwd = page.run_js("var e=document.querySelector('input[name=password]');return e?e.value:''") or ''
+            if not cur_pwd:
+                pwd_input = page.ele('css:input[name="password"]')
+                if pwd_input:
+                    pwd_input.input(password, clear=True)
+
             print("点击 Login 按钮...")
             login_btn.click()
 
